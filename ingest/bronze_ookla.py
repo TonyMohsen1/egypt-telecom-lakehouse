@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """
-Bronze: land Egypt's mobile-network tiles from Ookla Open Data, raw.
+Pulls Egypt's mobile tiles out of the public Ookla bucket and lands them as
+parquet, one file per quarter, published columns untouched.
 
-  * Raw stays raw: the published columns are stored untouched, plus provenance.
-  * Partitioned: source / type / year / quarter.
-  * Idempotent: one file per partition, an existing file is never rewritten.
-  * Loud failures: a quarter that will not download fails the run.
+The cut here is a rectangle, not the country. A box is one comparison per row
+and needs nothing installed; the real border is a point-in-polygon test in
+transform/silver_tiles.py, which is also where tiles get a city. Every row keeps
+the source URL and the ingest time, so any number can be traced to a download.
+
+A partition that already exists is never rewritten, so a rerun costs one count(*).
 """
 import datetime as dt
 import os
@@ -18,6 +21,9 @@ TYPE = "mobile"
 QUARTERS = [(2024, 4), (2025, 1), (2025, 2), (2025, 3), (2025, 4),
             (2026, 1), (2026, 2), (2026, 3)]
 BBOX = (24.7, 22.0, 36.9, 31.7)  # west, south, east, north
+# A box around Egypt, so it also contains the Negev, Gaza, southern Jordan, north-west
+# Saudi Arabia and a wide strip of the Red Sea. That is fine here and cheaper than the
+# alternative; the real border is applied in silver.
 ROOT = os.environ.get("LAKE_ROOT", "data/bronze")
 RUN_TS = dt.datetime.now(dt.timezone.utc).isoformat()
 

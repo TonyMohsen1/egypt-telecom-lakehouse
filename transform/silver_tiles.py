@@ -1,16 +1,25 @@
 #!/usr/bin/env python3
 """
-Silver: one typed, deduplicated, geo-labelled tile table from the bronze files.
+Builds silver.tiles from the bronze parquet files.
 
-  * Dedupe on (quadkey, year, quarter); the newest ingest wins.
-  * Units are made explicit: kbps -> Mbps.
-  * Each tile gets the nearest major city within 80 km, otherwise "مناطق أخرى".
-  * Written as parquet partitioned by year/quarter, plus lake.duckdb.
+Dedupes on (quadkey, year, quarter), converts kbps to Mbps once, keeps only the
+tiles whose centre is inside Egypt, and gives each one the nearest city within
+80 km. Anything further out becomes مناطق أخرى.
+
+The country filter sits here and not in bronze on purpose: bronze lands a box,
+which is cheap and needs no geometry. The border needs the polygon in
+reference/egypt_boundary.geojson plus DuckDB's spatial extension, and it belongs
+with the other decisions (units, dedupe, city labels) so there is one place to
+change. quality/checks.py tests the same boundary, so a regression fails the build
+instead of quietly shipping wrong numbers again.
 """
 import os
 import sys
 
 import duckdb
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BOUNDARY = os.path.join(HERE, "..", "reference", "egypt_boundary.geojson")
 
 
 def show(con, sql):
@@ -50,12 +59,24 @@ CITIES = [
 ]
 
 
+def load_spatial(con):
+    """spatial does the point-in-polygon test. It installs itself once, then caches."""
+    try:
+        con.execute("LOAD spatial;")
+    except duckdb.Error:
+        print("installing the DuckDB spatial extension (first run only)")
+        con.execute("INSTALL spatial; LOAD spatial;")
+
+
 def build(con):
     con.execute("CREATE SCHEMA IF NOT EXISTS silver")
     con.execute("CREATE TABLE IF NOT EXISTS city_ref (city VARCHAR, lat DOUBLE, lon DOUBLE)")
     con.execute("DELETE FROM city_ref")
     con.executemany("INSERT INTO city_ref VALUES (?,?,?)", CITIES)
 
+    # Egypt's true outline, from the committed GeoJSON. One row, one geometry.
+    con.execute("CREATE OR REPLACE TABLE egypt_boundary AS SELECT geom FROM ST_Read(?)",
+                [BOUNDARY])
     con.execute(f"""
         CREATE OR REPLACE TABLE silver.tiles AS
         WITH raw AS (
@@ -82,13 +103,23 @@ def build(con):
             FROM raw
             WHERE rn = 1 AND quadkey IS NOT NULL
         ),
+        -- Bronze landed a rectangle: its north-east corner is the Negev, Gaza,
+        -- southern Jordan and north-west Saudi Arabia, and the east side runs out
+        -- over the Red Sea. A tile counts as Egyptian when its centre is inside
+        -- the country polygon. 23% of the bronze tiles fail this test.
+        egypt AS (
+            SELECT quadkey, year, quarter, lon, lat, down_mbps, up_mbps, latency_ms,
+                   tests, devices, source_url, ingest_ts_utc
+            FROM clean
+            WHERE ST_Contains((SELECT geom FROM egypt_boundary), ST_Point(lon, lat))
+        ),
         nearest AS (
             SELECT c.*, r.city,
                    111.32 * sqrt(
                        pow(c.lat - r.lat, 2) +
                        pow((c.lon - r.lon) * cos(radians(r.lat)), 2)
                    ) AS dist_km
-            FROM clean c
+            FROM egypt c
             CROSS JOIN city_ref r
             QUALIFY row_number() OVER (
                 PARTITION BY c.quadkey, c.year, c.quarter ORDER BY dist_km
@@ -110,13 +141,30 @@ def build(con):
     return n
 
 
+def report_dropped(con):
+    """Print what the country filter threw away, so it is never invisible."""
+    con.execute("CREATE OR REPLACE TEMP TABLE bronze_tiles AS SELECT * FROM read_parquet(?)",
+                [BRONZE])
+    total, outside = con.execute("""
+        SELECT count(*),
+               count(*) FILTER (WHERE NOT ST_Contains(
+                   (SELECT geom FROM egypt_boundary), ST_Point(tile_x, tile_y)))
+        FROM bronze_tiles
+    """).fetchone()
+    kept = total - outside
+    print(f"country filter: kept {kept:,} of {total:,} bronze tiles "
+          f"({outside:,} dropped as outside Egypt, {100.0 * outside / total:.1f}%)")
+
+
 def main():
     os.makedirs(SILVER, exist_ok=True)
     con = duckdb.connect(os.path.join(SILVER, "lake.duckdb"))
+    load_spatial(con)
     n = build(con)
+    report_dropped(con)
     print(f"silver.tiles rows: {n:,}")
     show(con, """
-        SELECT year, quarter, count(*) AS tiles,
+        SELECT year, quarter, count(*) AS tiles, sum(tests) AS tests,
                round(avg(down_mbps),1) AS down_mbps,
                round(avg(latency_ms),1) AS latency_ms
         FROM silver.tiles GROUP BY 1,2 ORDER BY 1,2

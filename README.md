@@ -1,230 +1,214 @@
-# Egypt Mobile Network Lakehouse
+# Egypt mobile network lakehouse
 
-A three-layer lakehouse over public Ookla Speedtest data, built with DuckDB and Parquet,
-that tracks how Egypt's mobile networks actually performed for users across eight
-quarters (2024 Q4 to 2026 Q3).
+I wanted to know one thing: between the last quarter of 2024 and the third quarter of
+2026, did Egypt's mobile networks actually get faster for people using them, or did the
+headline numbers just look better?
 
-**The question.** Egypt's operators spent 2025 and 2026 adding capacity and spectrum. Did
-download speed, upload speed and latency improve for the typical user, and did every part
-of the country share in it?
+They got faster. Average download over Egypt's tiles went from 28.3 to 46.9 Mbps. The
+median tile went from 22.4 to 38.2, so it wasn't only the best cells pulling the average
+up. Upload went 8.8 to 12.6 Mbps. Latency barely moved: 39.4 to 37.5 ms, and it got worse
+before it got better.
 
-**The short answer.** Download speed rose 57% nationally and the median tile rose 69%.
-Latency fell 3 ms. Every one of the 26 cities tracked improved year on year, and the
-largest gains came from outside the big cities. The exception is responsiveness on the
-Red Sea coast, which barely moved.
+The thing I didn't expect was the Red Sea. Hurghada averages 81 ms and Sharm El Sheikh 73,
+against 31 in Cairo, on download speeds that are above the national average. The coast has
+fast radios and a bad path back to the rest of the internet.
 
-1.93M speedtests · 215,865 tile-quarter rows · 8 quarters · 27 geographic groups · one
-dependency (`duckdb`) for the whole pipeline
+Source is Ookla Open Data, the mobile tiles, eight quarters, 984k speedtests after
+filtering. Everything below is computed from the parquet files in `data/`, which the
+pipeline rebuilds from the public bucket.
 
----
+## Why DuckDB
 
-## Key findings
+Because the whole country is 166k rows. A Spark cluster for this would be a costume. DuckDB
+reads the parquet files in place, does the window functions and the point-in-polygon test
+without a server, and the whole pipeline runs in seconds on a laptop. I would
+reach for Spark or Athena if I were processing the global file, which is what you have to
+download to get one country out of it. That part is the real cost and I'll come back to it.
 
-- **Average download across Egypt's tiles rose from 37.4 to 58.6 Mbps** between 2024 Q4
-  and 2026 Q3, **+57%**. The median tile rose from 23.6 to 39.9 Mbps, **+69%**: the
-  improvement reached typical tiles, not only the fastest ones.
-- **Upload rose from 9.9 to 13.6 Mbps (+37%)**, the weakest of the three metrics. Upstream
-  capacity is the binding constraint on a mobile network that now sells video calls and
-  cloud backup.
-- **Average latency fell from 40.4 to 37.4 ms**, after peaking at 42.4 ms in 2025 Q1.
-- **In the last year alone, download rose 17.9%** (49.7 to 58.6 Mbps), so the trend had not
-  flattened when the data ends.
-- **Every group improved year on year, and the biggest gains were outside the big cities:**
-  +55.7 Mbps in the residual "Other areas" group, +51.0 in Luxor, +38.9 in Arish, against
-  +15.5 in Cairo, +10.3 in Alexandria and +8.6 in Giza.
-- **Absolute speed still favours the cities:** Cairo 59.5, Giza 55.1, Alexandria 51.2 Mbps.
-  The slowest groups are Fayoum (38.8), Damanhour (39.7) and Zagazig (41.6).
-- **Latency is a geography story, not a speed story.** Cairo, Giza and Alexandria sit at
-  30-31 ms and the Delta and canal cities at 36-41 ms, while Hurghada averages 80.8 ms and
-  Sharm El Sheikh 57.2 ms on download speeds of 56.9 and 65.3 Mbps.
-- **Coverage and sample depth moved in opposite directions:** tiles held between 23k and 29k
-  while speedtests per tile fell from 11.7 to 6.5, so later quarters rest on thinner
-  evidence per tile. That is a real limit on the precision of the newest numbers, and it is
-  why the charts below show sample size next to every ranking.
+The one non-obvious dependency: DuckDB's `spatial` extension, which installs itself the
+first time `transform/silver_tiles.py` runs and is cached after that.
 
-### National trend
+## What was annoying
 
-![National mobile download and upload speed by quarter](charts/01_national_speed_trend.png)
+Ookla publishes one global parquet file per quarter. There is no country column, only
+`tile_x` and `tile_y`, so you download the world to keep a rectangle around Egypt. Fine
+once. Annoying eight times.
 
-| Quarter | Tiles | Speedtests | Avg download (Mbps) | Median download (Mbps) | Avg upload (Mbps) | Avg latency (ms) |
+A "tile" is a zoom-16 quadkey, about 600 m across, holding the average of every Speedtest
+taken inside it. It is a geography, not a city and not a person. So "how fast is Cairo" is
+a question the data cannot answer directly. I had to invent a rule: nearest of 26 city
+reference points, capped at 80 km, everything else falls into one residual bucket. It is a
+judgement call and it is one line of SQL you can argue with.
+
+Test counts per tile run from 1 to 2,717, and the median tile has 2. Most of the map is
+thin evidence: 71% of the tile-quarters here hold fewer than five tests. So an average over
+tiles and an average over tests describe two different countries. I use the per-tile average
+for the national number, because the question I care about is what a place looks like on the
+map, and I say which one I used. In 2026 Q3 the per-tile average is 46.9 Mbps and the
+test-weighted average is 54.5.
+
+## The border bug
+
+My first version selected Egypt with a bounding box: longitude 24.7 to 36.9, latitude 22.0
+to 31.7. Egypt is not a rectangle. That box contains the Negev, Gaza, southern Jordan,
+north-west Saudi Arabia and a wide strip of the Red Sea, and I shipped it without looking
+at a map.
+
+49,720 of the 215,865 tiles it landed, 23% of the tiles and 49% of the speedtests, had
+their centre outside Egypt:
+
+| Where the tiles actually were | Tiles | Speedtests | Avg download |
+| --- | ---: | ---: | ---: |
+| Saudi Arabia | 18,728 | 716,516 | 100.9 |
+| Israel | 13,697 | 78,232 | 100.1 |
+| Jordan | 8,595 | 33,299 | 63.6 |
+| Palestine | 4,384 | 26,399 | 37.3 |
+| Open water | 4,291 | 90,252 | 56.0 |
+| Libya | 25 | 44 | 18.3 |
+
+Those tiles were much faster than Egypt's, so the old national numbers were flattering. The
+2026 Q3 average was 58.6 Mbps. It is 46.9. Upload was 13.6, it is 12.6. The trend is
+steeper than I first reported, not flatter (+66% over the eight quarters instead of +57%),
+because the first quarter was the most contaminated one.
+
+Three findings I had to withdraw:
+
+- "Other areas" was mostly not Egypt. It averaged 100.3 Mbps on 43,237 tests and I wrote
+  about it as if it said something about rural Egypt. It was Saudi Arabia and the Red Sea.
+  It is now 77.8 Mbps on 6,173 tests, 4% of the quarter instead of 23%.
+- Arish was the fastest-improving group I had (+38.9 Mbps). Those tiles were in Israel. On
+  Egyptian tiles only, Arish is the slowest group in the country at 27.5 Mbps.
+- Sharm's latency looked like 57 ms because Jordanian and Israeli tiles inside the 80 km
+  radius were averaging into it. It is 73 ms.
+
+The fix is a point-in-polygon test on each tile's centre against
+`reference/egypt_boundary.geojson`, a Natural Earth 10m country boundary. Bronze still lands
+a rectangle on purpose, because a box filter is one comparison per row and needs no
+geometry library, and the real border is applied in silver where the tiles get typed and
+labelled. `quality/checks.py` now asserts that zero tiles outside Egypt survive that step,
+so the same mistake fails the build next time instead of shipping.
+
+The rule has a cost I should state: a tile whose centre falls in the water is dropped even
+when half of it is on the beach. Using the tile footprint instead of the centre keeps 1,475
+more tiles and 0.5% of tests, and moves the 2026 Q3 average from 46.9 to 47.1. So it does
+not change any conclusion here, but it is a bias and it works against coastal cells.
+
+## How it's built
+
+Three layers, and each one exists because I kept wanting to change a decision without
+re-running a download.
+
+```
+Ookla Open Data (public S3, one global parquet per quarter)
+        |
+BRONZE  data/bronze/.../egypt_tiles.parquet
+        what I downloaded, untouched, plus the URL and the UTC time it landed
+        |
+SILVER  silver.tiles
+        only tiles inside Egypt, deduped on (quadkey, year, quarter),
+        kbps converted to Mbps once, nearest city within 80 km
+        |
+GOLD    national_quarter, city_quarter, city_latest
+        the three tables a chart or a dashboard reads
+```
+
+`ingest/bronze_ookla.py` downloads and filters, and never rewrites a partition it already
+has, so a rerun costs one `count(*)` per file. `transform/silver_tiles.py` is the only place
+units change and the only place that decides what counts as Egypt. `transform/gold_market.py`
+builds the three small tables: 8 rows, 216 rows, 27 rows. `quality/checks.py` is the gate
+and exits non-zero. Charts come from gold only.
+
+## The numbers
+
+| Quarter | Tiles | Speedtests | Avg down | Median down | Avg up | Avg latency |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2024 Q4 | 28,957 | 337,445 | 37.4 | 23.6 | 9.9 | 40.4 |
-| 2025 Q1 | 23,128 | 244,558 | 43.6 | 27.4 | 11.1 | 42.4 |
-| 2025 Q2 | 25,658 | 255,038 | 49.8 | 32.4 | 12.4 | 39.2 |
-| 2025 Q3 | 26,552 | 246,859 | 49.7 | 31.8 | 12.7 | 40.2 |
-| 2025 Q4 | 26,910 | 237,130 | 49.6 | 30.4 | 12.2 | 41.3 |
-| 2026 Q1 | 27,927 | 228,416 | 51.6 | 33.8 | 12.9 | 39.0 |
-| 2026 Q2 | 28,039 | 192,590 | 55.6 | 36.2 | 13.6 | 37.2 |
-| 2026 Q3 | 28,694 | 186,682 | 58.6 | 39.9 | 13.6 | 37.4 |
+| 2024 Q4 | 21,425 | 115,840 | 28.3 | 22.4 | 8.8 | 39.4 |
+| 2025 Q1 | 16,384 | 86,735 | 32.9 | 26.4 | 9.9 | 41.0 |
+| 2025 Q2 | 19,244 | 121,409 | 41.4 | 32.1 | 11.6 | 38.0 |
+| 2025 Q3 | 20,494 | 133,606 | 38.9 | 31.0 | 11.6 | 39.9 |
+| 2025 Q4 | 20,372 | 118,391 | 37.8 | 29.8 | 11.0 | 41.1 |
+| 2026 Q1 | 22,308 | 133,215 | 40.5 | 32.4 | 11.7 | 39.2 |
+| 2026 Q2 | 22,506 | 131,979 | 43.7 | 34.8 | 12.4 | 37.0 |
+| 2026 Q3 | 23,412 | 142,801 | 46.9 | 38.2 | 12.6 | 37.5 |
 
-Totals: 215,865 tile-quarter rows and 1,928,718 speedtests.
+Mbps and ms. 166,145 tile-quarter rows, 983,976 speedtests.
 
-![National average latency by quarter](charts/02_national_latency_trend.png)
+![Download and upload by quarter](charts/01_national_speed_trend.png)
 
-### Where the improvement happened
+![Latency by quarter](charts/02_national_latency_trend.png)
 
-![Download speed and latency by city, 2026 Q3](charts/04_city_ranking_2026q3.png)
+![Tiles and tests per tile](charts/03_coverage_and_sample_depth.png)
 
-![Year-on-year change in download speed by city](charts/05_city_yoy_change.png)
+Cities in the latest quarter, both charts sorted the same way:
 
-### Coverage against sample depth
+![Download and latency by city, 2026 Q3](charts/04_city_ranking_2026q3.png)
 
-![Tiles covered and tests per tile by quarter](charts/03_coverage_and_sample_depth.png)
+![Year-on-year change by city](charts/05_city_yoy_change.png)
 
----
+26 of 27 groups improved year on year. Luxor gained the most (+51.0 Mbps, and its 116.3
+average is the highest in the country, on 2,070 tests so I wouldn't bet a decision on it),
+then Aswan (+29.3) and the residual group (+20.8). Cairo +15.5, Alexandria +10.3, Giza
++8.6. Arish is the only fall, -2.7 Mbps on 178 tests, which is not enough data to call a
+decline.
 
-## Architecture
+## What I'd do differently
 
-```
-Ookla Open Data  (public S3, one global parquet file per quarter)
-        |
-        v
-BRONZE  data/bronze/source=ookla/type=mobile/year=YYYY/quarter=Q/egypt_tiles.parquet
-        Published columns untouched, filtered to Egypt's bounding box,
-        plus source_url and ingest_ts_utc on every row.
-        |
-        v
-SILVER  silver.tiles  (DuckDB table, mirrored to partitioned parquet)
-        Deduplicated on (quadkey, year, quarter), units normalised to Mbps,
-        every tile labelled with its nearest city within 80 km.
-        |
-        v
-GOLD    gold.national_quarter  |  gold.city_quarter  |  gold.city_latest
-        Small, wide, report-ready. Nothing downstream reads silver directly.
-```
+Download once, keep the world. I filter at ingest, which means the bronze layer is already
+a decision. If I were doing this again I'd land the raw global file for the quarters I care
+about in cheap object storage and do every cut downstream. Then the border bug would have
+been a rebuild, not a redownload.
 
-| Layer | Object | Grain | Rows | Built by |
-| --- | --- | --- | --- | --- |
-| Bronze | `data/bronze/.../egypt_tiles.parquet` | one published tile row per quarter | 215,865 across 8 files | `ingest/bronze_ookla.py` |
-| Silver | `silver.tiles` | one tile per quarter | 215,865 | `transform/silver_tiles.py` |
-| Gold | `gold.national_quarter` | one row per quarter | 8 | `transform/gold_market.py` |
-| Gold | `gold.city_quarter` | city x quarter, test-weighted | 216 | `transform/gold_market.py` |
-| Gold | `gold.city_latest` | one row per city, latest quarter + YoY | 27 | `transform/gold_market.py` |
+Put the boundary in from day one. A rectangle is not a country and I knew that.
 
-### What each layer guarantees
+Carry an English city name through silver. Right now the gold tables store Arabic and the
+chart script holds a mapping. It works and it's in the wrong place.
 
-- **Bronze is raw and idempotent.** One file per partition, never rewritten. Re-running the
-  ingest costs a `count(*)` per existing partition and nothing else. A quarter that will not
-  download fails the run instead of leaving a silent gap.
-- **Silver is the only place units change.** Ookla publishes kbps; `silver` divides once and
-  names the result `down_mbps`. Nothing downstream re-derives units, so a number cannot drift
-  between tables.
-- **Gold is what a report reads.** Three tables of 8, 216 and 27 rows. A dashboard, a
-  notebook or a chart loads them in milliseconds without touching 215k rows of tiles.
-
-## Design decisions
-
-**Deduplicate on the natural key, newest ingest wins.** A quarter can be re-downloaded; the
-pipeline keeps one row per `(quadkey, year, quarter)` using `row_number()` over
-`ingest_ts_utc DESC`. The `quality/checks.py` gate then proves there are no duplicates left,
-so a bug in the window cannot pass quietly.
-
-**Provenance on every row.** Each tile carries the S3 URL it came from and the UTC timestamp
-of the run that wrote it. Any figure in this README can be traced back to a file and a run
-without re-running anything.
-
-**City labels are an explicit approximation.** Ookla tiles are geographies, not
-municipalities, so "city" is defined as the nearest of 26 reference points, capped at 80 km,
-with everything further out falling into one residual group. That rule is visible in
-`transform/silver_tiles.py` and reversible; 23.2% of the latest quarter's tests fall outside
-the radius, which is why "Other areas" appears in every ranking rather than being dropped.
-
-**Two weightings, both stated.** City averages are weighted by speedtests, because a city
-with 700 tests and one with 39,000 should not count the same. The national table averages
-over tiles, which is the right grain for "what does a place look like on the map". They
-disagree: in 2026 Q3 the per-tile average is 58.6 Mbps and the test-weighted average is
-64.6 Mbps. The README quotes the per-tile figure and says so, instead of picking whichever
-number is larger.
-
-**A quality gate that fails the build.** `quality/checks.py` asserts no null keys, no
-duplicate tiles, positive speeds, plausible latency, a city label on every tile, and at
-least 10,000 tiles in every quarter. It exits non-zero, so it can sit in front of anything.
-
-## Repository layout
-
-```
-.
-├── ingest/bronze_ookla.py      # pull Egypt's tiles from Ookla Open Data
-├── transform/silver_tiles.py   # clean, dedupe, convert units, label cities
-├── transform/gold_market.py    # build the three report tables
-├── quality/checks.py           # data-quality gate, non-zero exit on failure
-├── sql/queries.sql             # the questions this project answers
-├── charts/make_charts.py       # renders every figure in this README from gold
-├── charts/*.png                # committed output, so the results are readable without a run
-├── requirements.txt
-└── data/                       # not in git: rebuilt from the public source
-```
+Get the operator and technology split, which this source does not have. Everything here is
+"the network", and that hides the interesting question, which is whether the gains came from
+new spectrum, more sites, or backhaul.
 
 ## Running it
 
-Python 3.10 or newer. One dependency for the pipeline.
+Python 3.10+ and one dependency.
 
 ```bash
 pip install -r requirements.txt
-
-python ingest/bronze_ookla.py     # download and filter 8 quarters (needs internet, ~minutes)
-python transform/silver_tiles.py  # silver.tiles + partitioned parquet
+python ingest/bronze_ookla.py     # download 8 quarters and filter (needs internet, minutes)
+python transform/silver_tiles.py  # country filter, dedupe, units, city labels
 python transform/gold_market.py   # the three gold tables
 python quality/checks.py          # must print ALL CHECKS PASSED
-python charts/make_charts.py      # optional: regenerate the figures
+python charts/make_charts.py      # optional, regenerates the five PNGs
 ```
 
-The first step reads each quarter's global parquet file from the public Ookla bucket and
-keeps only Egypt's bounding box, so it downloads considerably more than the repo ever holds.
-The other steps run locally and finish in seconds.
+`data/` is not committed. It is reproducible from the public source and the licence does not
+let me redistribute it. The PNGs are committed so you can see the result without running
+anything. Set `LAKE_ROOT` to build somewhere other than `./data`.
 
-`data/` is not in the repository: the pipeline is reproducible from the source, and the
-data is licensed for non-commercial use only. The charts are committed so a reader can see
-the result without running anything.
+`reference/build_egypt_boundary.py` regenerates the boundary file from Natural Earth if you
+want to check where it came from. You don't need it to run the pipeline.
 
-Set `LAKE_ROOT` to build the lake somewhere other than `./data`.
+## Limits
 
-## Data
+Tiles are not people. A tile is an aggregate of tests that happened to be taken inside a
+600 m square, so tile counts say nothing about population or coverage.
 
-**Source:** [Ookla Open Data, Speedtest Global Performance](https://registry.opendata.aws/speedtest-global-performance/),
-the `mobile` tiles. A tile is a zoom-16 quadkey, roughly 600 m across, holding the average
-download, upload and latency of the speedtests taken inside it. Aggregated at the tile
-level, so no individual test is exposed.
+Small groups are noise. Anything under about 5,000 tests in a quarter (that is 22 of the 27
+groups in the latest one, drawn pale in the charts) should be read as a direction, not a
+number.
 
-**Coverage:** 8 quarters, 2024 Q4 to 2026 Q3, Egypt only (longitude 24.7-36.9, latitude
-22.0-31.7). Between 23,128 and 28,957 tiles per quarter, 1.93M speedtests in total.
+The residual group is still a mix. 4.3% of tests fall outside the 80 km city radius and
+average 77.8 Mbps, faster than every city except Luxor. Probably a rural tile only exists
+where enough tests happened and where a recent deployment reached, but this data cannot
+separate that from real performance, so I call it what it is: a residual.
 
-**Licence:** CC BY-NC-SA 4.0, non-commercial with attribution. No data is redistributed in
-this repository.
+No carrier or 4G/5G split in the public tiles, so none of this can be attributed to a
+specific operator's investment.
 
-## Limitations
+Quarters trail the present, since a quarter's file only appears after it closes.
 
-- **Tile averages are not user measurements.** Each row is already an aggregate of the tests
-  in that ~600 m cell, so a "tile" is not a person and tile counts do not measure population
-  or coverage quality directly.
-- **Small groups are noisy.** Luxor averages 56.5 Mbps in 2026 Q1 and 116.3 Mbps two quarters
-  later on roughly 300 tiles and 1,000-2,000 tests. Anything under about 5,000 tests is
-  indicative only, which is why those bars are drawn pale.
-- **"Other areas" is heterogeneous.** 23.2% of tests fall outside the 80 km city radius, and
-  that bucket averages 100.3 Mbps, faster than every city except Luxor. The most likely
-  explanation is that a rural tile only exists where enough tests happened and where a recent
-  deployment reached, but this dataset cannot separate that from real performance, so the
-  group is reported as a residual and not as "rural Egypt".
-- **No carrier, device or technology split.** Ookla's public tiles do not break results down
-  by operator or by 4G/5G, so none of these gains can be attributed to a specific network
-  investment. That would need a different source.
-- **Sample depth is falling.** Tests per tile halved over the period while tile coverage held,
-  so the newest quarter is the least certain one in the series.
-- **Quarter boundaries are calendar quarters**, and a quarter's file appears only after it
-  closes, so the series always trails the present.
+## Credit
 
-## Next steps
-
-- Add the `fixed` tiles and compare mobile against fixed broadband in the same cities.
-- Carry a `city_en` column through silver so the gold tables are English-readable without a
-  display mapping in the chart layer.
-- Orchestrate the quarterly refresh with Airflow or Prefect, refreshing only the new
-  partition, and run `quality/checks.py` as the gate before publishing.
-- Attribute the gains by operator and by radio technology, which needs a source with that
-  dimension.
-- Publish `gold.city_quarter` behind a small dashboard so the series updates itself.
-
-## Attribution
-
-Speedtest data by Ookla, used under CC BY-NC-SA 4.0.
+Speedtest data by Ookla, CC BY-NC-SA 4.0, non-commercial with attribution.
 <https://registry.opendata.aws/speedtest-global-performance/>
+
+Country boundary from Natural Earth, public domain. <https://www.naturalearthdata.com/>
