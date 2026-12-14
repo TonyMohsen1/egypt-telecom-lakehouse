@@ -1,0 +1,5 @@
+# Pipeline. Python 3.10 or newer.
+duckdb>=1.0,<2.0
+
+# Charts only (charts/make_charts.py). Not needed to build the lake.
+matplotlib>=3.8
